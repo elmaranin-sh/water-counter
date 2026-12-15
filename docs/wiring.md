@@ -48,13 +48,16 @@ Nordic specifies 13 kΩ typical for the internal pull-up, with a range of 11–1
 
 The D7 pull-up stays enabled in System ON idle. Pressing the button grounds D7, and GPIO SENSE wakes the CPU on that first press. The firmware debounces the switch for 20 ms and acts on release. The firmware disables UART0 so D7 can serve as the button input. The debug console uses USB and is available after a USB-powered boot.
 
-| Gesture | Firmware response |
-| --- | --- |
-| Short press while unpaired | Searches for a network for up to 60 seconds. Enable permit-join in Zigbee2MQTT first. The green LED blinks during the search. |
-| Short press while paired | Lights the green LED briefly, requests the time, and refreshes the display. |
-| Hold for 10 seconds, then release | The green LED turns steady at 10 seconds. Releasing the button clears Zigbee network settings and preserves meter readings and calibration. |
+Starting with firmware 1.0.8, the meter pairs and reconnects automatically. The display shows the current Zigbee state.
 
-Starting with firmware 1.0.6, a paired meter automatically retries its saved network if it loses contact or starts while the network is down. The first retry is after five seconds. The delay doubles after each attempt up to five minutes. Leave permit-join closed during recovery. A new meter or one whose network settings you cleared waits for a short button press to pair.
+| Display | What the meter does |
+| --- | --- |
+| `pairing` | A new meter searches for an open network. Enable permit-join in Zigbee2MQTT. The green LED flashes on retries, which are at most a minute apart. |
+| `rejoining` | The meter retries its saved network. Leave permit-join closed. After a failed attempt, the delay doubles from five seconds up to five minutes. Once the delay exceeds two minutes, the meter also tries a Trust Center rejoin. |
+| `joined` | The meter has joined the network. The green LED lights for one second on connection. |
+| `offline` | After removal, the meter waits for the next boot before it searches for an open network. |
+
+To remove the meter from the network, hold D7 until the green LED lights steadily at 10 seconds, then release it. This clears the Zigbee network settings and preserves meter readings and calibration. Short presses have no effect. To pair again, enable permit-join on the intended network and restart the meter.
 
 ## Battery sensing
 

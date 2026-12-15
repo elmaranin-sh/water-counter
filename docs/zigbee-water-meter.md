@@ -49,7 +49,7 @@ The onboard divider uses P0.14 as an open-drain enable and P0.31 (AIN7) for volt
 
 ## Pairing button and battery operation
 
-Use the external button for pairing, status, and network reset. The wiring guide lists its terminals, pull-up, press durations, and LED feedback. [External Zigbee button](wiring.md#external-zigbee-button)
+The meter pairs and rejoins automatically. Use the external button to remove it from the network. The wiring guide lists its terminals, pull-up, press durations, and LED feedback. [External Zigbee button](wiring.md#external-zigbee-button)
 
 Booting on USB keeps the CPU awake for debugging. Booting on battery lets the CPU sleep in System ON while the Zigbee end device polls its parent. Reed and button interrupts, the panel BUSY signal, and the session and radio timers can wake it. The panel sleeps after each refresh in either mode. [Battery test](development.md#test-on-battery-power)
 

@@ -6,7 +6,7 @@ For later updates, replace the code in **Settings → Dev console → External c
 
 To upgrade an already paired meter to 0.01 V precision, flash the new firmware first. Then save the matching converter and click **Reconfigure** on the device page. This sets up automatic reports for the new voltage attribute. [Firmware installation](development.md#install-over-usb)
 
-1. Enable permit-join in Zigbee2MQTT. Briefly press the external Zigbee button. The green LED blinks during the pairing window and lights briefly on connection. [Button wiring](wiring.md#meter-inputs-and-zigbee-button)
+1. Enable permit-join in Zigbee2MQTT. Starting with firmware 1.0.8, a new meter searches automatically and lights the green LED briefly on connection. On earlier firmware, briefly press D7 to start pairing. [Button wiring](wiring.md#meter-inputs-and-zigbee-button)
 2. Open the device named `XIAO-WaterDual`. With water flow stopped, enter the physical dial readings using `calibrate_cold` and `calibrate_hot` in m³. For example, enter `123.456` for 123 m³ and 456 L. The equivalent USB command is `meters cold 123.456`.
 3. Check `water_consumed_cold` and `water_consumed_hot` in Home Assistant and select them as water sources on the Energy dashboard. At the default rate, each complete cycle after calibration adds 0.010 m³. The cold and hot pulse counts each start at zero when you set that dial reading. The display estimates session usage at each contact edge. Starting with firmware 1.0.7, Zigbee updates session volumes on each completed cycle.
 4. With the default settings, complete one cold cycle and check for 10 L cold, 0 L hot, and 10 L total. Complete two hot cycles in the same session. The hot reading should rise to 10 L and then 20 L, and the total to 20 L and then 30 L. After two minutes without flow, the final readings should still be 10 L cold, 20 L hot, and 30 L total.
@@ -52,7 +52,7 @@ An endpoint identifies a function on the device. A cluster defines the attribute
 | 3 (device) | Time, `0x000A` | Client | Reads LocalTime from endpoint 1 on the coordinator after joining and once per hour. |
 | 3 (device) | Water device, `0xFC11` | Server | Reports the combined session volume and the battery voltage shown on the display. Accepts clock and meter settings. |
 
-The two water endpoints use the same commands and attributes. For example, sending calibration to endpoint 2 sets the hot dial. Changing that command's destination to endpoint 1 sets the cold dial. The D7 button handles pairing and network reset locally.
+The two water endpoints use the same commands and attributes. For example, sending calibration to endpoint 2 sets the hot dial. Changing that command's destination to endpoint 1 sets the cold dial. Hold D7 for 10 seconds and release it to clear the saved network.
 
 | Custom cluster | Attribute 0 | Attribute 1 | Attribute 2 | Attribute 3 |
 | --- | --- | --- | --- | --- |
@@ -63,9 +63,9 @@ The battery voltage attribute is an unsigned 16-bit integer. A value of 386 mean
 
 ## When battery voltage updates
 
-The XIAO measures the battery as it starts each display refresh. Boot, a water pulse, session completion, a power change, or a brief press of the external D7 button can request a refresh. The display waits at least 35 seconds between refresh starts and combines pending requests.
+The XIAO measures the battery as it starts each display refresh. Boot, a water pulse, session completion, a power change, or a change in Zigbee connection status can request a refresh. The display waits at least 35 seconds between refresh starts and combines pending requests.
 
-When the rounded reading changes by at least 0.01 V, the XIAO can report it immediately. With reporting configured, it repeats the latest reading after an hour even if the display has stayed idle. The refresh arrow beside **Battery voltage** reads the stored value. For a fresh measurement, briefly press D7 on the paired XIAO and wait for the display to finish refreshing.
+When the rounded reading changes by at least 0.01 V, the XIAO can report it immediately. With reporting configured, it repeats the latest reading after an hour even if the display has stayed idle. The refresh arrow beside **Battery voltage** reads the stored value.
 
 Command 0 on `0xFC10` calibrates the addressed dial. Its payload contains the dial reading in litres followed by the next calibration revision, each a four-byte little-endian integer. Retrying the same revision and reading preserves pulses collected since calibration. Command 1 on `0xFC11` sets the local time using four bytes of local civil seconds since 2000-01-01. Commands 3 through 6 on the same cluster set the legacy timeout in minutes, litres per cycle, cold closed percentage and hot closed percentage, respectively. Each takes one unsigned 16-bit little-endian value. Command 7 takes the timeout in seconds as an unsigned 32-bit little-endian value. The device uses a separate monotonic timer for sessions.
 
@@ -77,7 +77,7 @@ Replace `water_meter` below with the Zigbee2MQTT friendly name. Read either abso
 {"water_consumed_cold": "", "water_consumed_hot": ""}
 ```
 
-The meter requests local time from Zigbee2MQTT on join and once an hour. A short press on D7 while paired requests the time again. Set the Zigbee2MQTT host's timezone to match Home Assistant. The display shows `no time` before synchronization and an asterisk when its last sync is over two hours old.
+The meter requests local time from Zigbee2MQTT on join and once an hour. Set the Zigbee2MQTT host's timezone to match Home Assistant. The display shows `no time` before synchronization and an asterisk when its last sync is over two hours old.
 
 To supply the time from Home Assistant, run the following MQTT action on startup and hourly. The converter keeps `local_time` available to automations and omits it from the device controls.
 
@@ -89,4 +89,4 @@ data:
     {{ {"local_time": (as_timestamp(now()) | int) - 946684800 + (now().utcoffset().total_seconds() | int)} | to_json }}
 ```
 
-A short press while paired requests status and a screen refresh. To forget the Zigbee network, hold the button until the green LED lights steadily at 10 seconds, then release. This preserves water readings and calibration. The USB `dfu` command still enters the UF2 bootloader.
+The meter automatically retries its saved network after an outage. To forget the network, hold D7 until the green LED lights steadily at 10 seconds, then release. This preserves water readings and calibration. The meter stays offline until the next boot. [Zigbee status and pairing](wiring.md#external-zigbee-button) The USB `dfu` command still enters the UF2 bootloader.

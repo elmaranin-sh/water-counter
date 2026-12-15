@@ -14,9 +14,9 @@ The display also shows local time and battery status. Starting on battery lets t
 
 ## Build and connect a counter
 
-1. **Wire the hardware.** The prototype uses a XIAO nRF52840 Sense, a WeAct GDEY0213Z98 e-paper panel, and two meters with dry reed contacts. Connect hot to D8 and cold to D9, each with a 100 kΩ pull-up to 3V3. A momentary button on D7 controls Zigbee pairing. [Wiring guide and pin assignments](docs/wiring.md)
+1. **Wire the hardware.** The prototype uses a XIAO nRF52840 Sense, a WeAct GDEY0213Z98 e-paper panel, and two meters with dry reed contacts. Connect hot to D8 and cold to D9, each with a 100 kΩ pull-up to 3V3. A 10-second hold on D7 clears the saved Zigbee network. [Wiring guide and pin assignments](docs/wiring.md)
 2. **Build and flash the firmware.** The project uses nRF Connect SDK v3.4.2 and the Zigbee add-on. The build guide includes the pinned add-on revision, USB flashing instructions, and a jumper test you can run before connecting the meters. [Build, flash, and test](docs/development.md)
-3. **Pair and calibrate.** Install the included Zigbee2MQTT converter, enable joining, and briefly press the pairing button. With water flow stopped, enter both physical dial readings. You can then select the hot and cold sensors as water sources on the Home Assistant Energy dashboard. [Zigbee2MQTT and Home Assistant setup](docs/zigbee2mqtt.md)
+3. **Pair and calibrate.** Install the included Zigbee2MQTT converter and enable joining. A new meter pairs automatically starting with firmware 1.0.8. With water flow stopped, enter both physical dial readings. You can then select the hot and cold sensors as water sources on the Home Assistant Energy dashboard. [Zigbee2MQTT and Home Assistant setup](docs/zigbee2mqtt.md)
 
 For details on how the firmware stores readings, handles reconnects, and updates the display, see the [water meter design](docs/zigbee-water-meter.md).
 
