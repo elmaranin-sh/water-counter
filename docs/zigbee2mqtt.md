@@ -15,7 +15,9 @@ To upgrade an already paired meter to 0.01 V precision, flash the new firmware f
 
 ## Installed firmware version
 
-Starting with 1.0.3, both firmware builds report their version in the Basic cluster on endpoint 3. Open the meter’s device details in Zigbee2MQTT to see its firmware version. After a USB flash, use **Re-interview** if the version is missing or stale. You can also read `genBasic.swBuildId` on endpoint 3 in the **Dev console**. Zigbee2MQTT publishes the interview result as `software_build_id` in `zigbee2mqtt/bridge/devices`. [Zigbee2MQTT device metadata](https://www.zigbee2mqtt.io/guide/usage/mqtt_topics_and_messages.html#zigbee2mqtt-bridge-devices)
+Starting with 1.0.3, both firmware builds report their version in the Basic cluster on endpoint 3. Zigbee2MQTT publishes this build ID as `software_build_id` in `zigbee2mqtt/bridge/devices`. Home Assistant shows it under **Device info**. The update card gets its version separately from the OTA result. [Zigbee2MQTT device metadata](https://www.zigbee2mqtt.io/guide/usage/mqtt_topics_and_messages.html#zigbee2mqtt-bridge-devices)
+
+The converter refreshes Home Assistant discovery when Zigbee2MQTT learns a new build ID. If **Device info** still shows the previous version, open the meter’s **Dev console** in Zigbee2MQTT. Select endpoint **3**, cluster **genBasic** and attribute **swBuildId**, then click **Read**. This checks the running firmware and refreshes discovery if the build ID changed. If the read fails after a restart, wait for the meter to reconnect and use **Re-interview**.
 
 The USB-only build uses the project’s [VERSION file](../VERSION). An OTA build reports the version passed to `ota/build.py`, which also signs the image with that version.
 

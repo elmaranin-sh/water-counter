@@ -75,17 +75,21 @@ function meterName(endpoint) {
     return meters.find(name => endpoints[name] === endpoint.ID);
 }
 
-// Each converter reload starts a new set, so the first reply from each meter refreshes discovery.
-const announcedDevices = new WeakSet();
+// Home Assistant gets the build ID from discovery, which can run before the meter finishes an update.
+const discoveredBuilds = new WeakMap();
 
-function refreshDiscoveryOnFirstMessage(converter) {
+function refreshDiscovery(meta) {
+    const {device} = meta;
+    if (discoveredBuilds.has(device) && discoveredBuilds.get(device) === device.softwareBuildID) return;
+    discoveredBuilds.set(device, device.softwareBuildID);
+    meta.deviceExposesChanged();
+}
+
+function withDiscovery(converter) {
     return {
         ...converter,
         convert(model, message, publish, options, meta) {
-            if (!announcedDevices.has(meta.device)) {
-                announcedDevices.add(meta.device);
-                meta.deviceExposesChanged();
-            }
+            refreshDiscovery(meta);
             return converter.convert(model, message, publish, options, meta);
         },
     };
@@ -178,7 +182,12 @@ export default {
         e.numeric("last_total", access.STATE_GET).withLabel("Total session consumption").withUnit("L"),
         e.numeric("battery_voltage", access.STATE_GET).withUnit("V").withValueStep(0.01),
     ],
-    fromZigbee: fromZigbee.map(refreshDiscoveryOnFirstMessage),
+    fromZigbee: [...fromZigbee.map(withDiscovery), {
+        cluster: "genBasic", type: ["attributeReport", "readResponse"],
+        convert: (_model, msg, _publish, _options, meta) => {
+            if (msg.endpoint.ID === endpoints.device && "swBuildId" in msg.data) refreshDiscovery(meta);
+        },
+    }],
     toZigbee: [...settings.map(({key, endpoint, converterKey = key, attribute, command, minimum = 1, maximum}) => ({
         key: [converterKey], endpoints: endpoint ? [endpoint] : undefined,
         convertGet: async (_ep, _key, meta) => meta.device.getEndpoint(endpoints.device).read(shared, [attribute]),
@@ -229,6 +238,10 @@ export default {
         },
     }],
     onEvent: async event => {
+        if (event.type === "deviceInterview" && event.data.status === "successful") {
+            refreshDiscovery(event.data);
+            return;
+        }
         if (!["deviceAnnounce", "start"].includes(event.type)) return;
         const device = event.data.device;
         if (!device.getEndpoint(endpoints.device)?.supportsInputCluster("genPowerCfg")) return;
