@@ -63,11 +63,13 @@ The two water endpoints use the same commands and attributes. For example, sendi
 
 The battery voltage attribute is an unsigned 16-bit integer. A value of 386 means 3.86 V, and `0xFFFF` means the sample is unavailable. Device attributes 4, 5 and 6 hold litres per cycle, cold closed percentage and hot closed percentage. These three settings and the legacy timeout use unsigned 16-bit integers. Attribute 7 holds the timeout in seconds as an unsigned 32-bit integer. The other custom attributes use unsigned 32-bit integers. Before the first full cycle, each session reading is `0xFFFFFFFF`. Before calibration, the standard 48-bit summation reads all ones. The converter publishes these unavailable readings as unknown.
 
-## When battery voltage updates
+## Battery level and voltage
+
+The device list shows **Battery level** from the converter’s `battery` property. The converter estimates charge from `battery_voltage` using the same LiPo curve as the display. The percentage can differ slightly because the meter rounds the reported voltage to 0.01 V. A reading of 2.50 V maps to 0%. An unavailable sample clears both readings.
 
 The XIAO measures the battery as it starts each display refresh. Boot, a water pulse, session completion, a power change, or a change in Zigbee connection status can request a refresh. The display waits at least 35 seconds between refresh starts and combines pending requests.
 
-When the rounded reading changes by at least 0.01 V, the XIAO can report it immediately. With reporting configured, it repeats the latest reading after an hour even if the display has stayed idle. The refresh arrow beside **Battery voltage** reads the stored value.
+When the rounded reading changes by at least 0.01 V, the XIAO can report it immediately. With reporting configured, it repeats the latest reading after an hour even if the display has stayed idle. The refresh arrow beside **Battery** or **Battery voltage** updates both readings from the stored sample.
 
 Command 0 on `0xFC10` calibrates the addressed dial. Its payload contains the dial reading in litres followed by the next calibration revision, each a four-byte little-endian integer. Retrying the same revision and reading preserves pulses collected since calibration. Command 1 on `0xFC11` sets the local time using four bytes of local civil seconds since 2000-01-01. Commands 3 through 6 on the same cluster set the legacy timeout in minutes, litres per cycle, cold closed percentage and hot closed percentage, respectively. Each takes one unsigned 16-bit little-endian value. Command 7 takes the timeout in seconds as an unsigned 32-bit little-endian value. The device uses a separate monotonic timer for sessions.
 

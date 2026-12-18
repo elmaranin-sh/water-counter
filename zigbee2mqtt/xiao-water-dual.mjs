@@ -75,6 +75,19 @@ function meterName(endpoint) {
     return meters.find(name => endpoints[name] === endpoint.ID);
 }
 
+// Zephyr's default LiPo curve used by battery_percent() in src/status.c, in mV at 10% intervals.
+const batteryCurve = [2502, 3146, 3372, 3449, 3532, 3602, 3680, 3764, 3842, 3936, 4032];
+
+function batteryPercent(mv) {
+    if (mv <= batteryCurve[0]) return 0;
+    for (let i = 1; i < batteryCurve.length; i++) {
+        const low = batteryCurve[i - 1];
+        const high = batteryCurve[i];
+        if (mv <= high) return (i - 1) * 10 + Math.round((mv - low) * 10 / (high - low));
+    }
+    return 100;
+}
+
 // Home Assistant gets the build ID from discovery, which can run before the meter finishes an update.
 const discoveredBuilds = new WeakMap();
 
@@ -127,7 +140,10 @@ const fromZigbee = [
             }
             if ("lastTotal" in msg.data) state.last_total = msg.data.lastTotal === 0xffffffff ? null : msg.data.lastTotal;
             if ("batteryCentivolts" in msg.data) {
-                state.battery_voltage = msg.data.batteryCentivolts === 0xffff ? null : msg.data.batteryCentivolts / 100;
+                const cv = msg.data.batteryCentivolts;
+                const valid = Number.isInteger(cv) && cv > 0 && cv < 0xffff;
+                state.battery_voltage = valid ? cv / 100 : null;
+                state.battery = valid ? batteryPercent(cv * 10) : null;
             }
             return state;
         },
@@ -180,6 +196,7 @@ export default {
         ...meters.map(name => e.numeric("last", access.STATE_GET).withEndpoint(name)
             .withLabel("Session consumption").withUnit("L")),
         e.numeric("last_total", access.STATE_GET).withLabel("Total session consumption").withUnit("L"),
+        e.battery().withAccess(access.STATE_GET).withDescription("Remaining charge estimated from the LiPo voltage"),
         e.numeric("battery_voltage", access.STATE_GET).withUnit("V").withValueStep(0.01),
     ],
     fromZigbee: [...fromZigbee.map(withDiscovery), {
@@ -227,7 +244,7 @@ export default {
         key: ["last_total"],
         convertGet: async (_ep, _key, meta) => meta.device.getEndpoint(endpoints.device).read(shared, ["lastTotal"]),
     }, {
-        key: ["battery_voltage"],
+        key: ["battery", "battery_voltage"],
         convertGet: async (_ep, _key, meta) => meta.device.getEndpoint(endpoints.device).read(shared, ["batteryCentivolts"]),
     }, {
         // Home Assistant automations can set the clock over MQTT without a dashboard control.
