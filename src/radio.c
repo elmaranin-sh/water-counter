@@ -4,17 +4,23 @@
 #include <zephyr/bindesc.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
 #include <zephyr/shell/shell.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/reboot.h>
 #include <zboss_api.h>
+#include <zb_diag_core_watchdog.h>
+#include "beacons.h"
 #include <zb_nrf_platform.h>
 #include <zigbee/zigbee_app_utils.h>
+#include <zigbee/zigbee_error_handler.h>
 #ifdef CONFIG_ZIGBEE_FOTA
 #include <zephyr/dfu/mcuboot.h>
 #include <zigbee/zigbee_fota.h>
 #endif
 #include "meter.h"
+
+LOG_MODULE_REGISTER(water_radio);
 
 #define COLD_EP 1
 #define HOT_EP 2
@@ -93,7 +99,11 @@ enum { LAST_LITRES, REVISION, PULSES };
 
 WATER_ATTRS(cold_water_attrs, COLD);
 WATER_ATTRS(hot_water_attrs, HOT);
-enum { LAST_TOTAL, BATTERY_CENTIVOLTS, SESSION_MINUTES_ATTR = 3, CYCLE_LITRES_ATTR, COLD_PERCENT_ATTR, HOT_PERCENT_ATTR, SESSION_SECONDS_ATTR };
+enum { LAST_TOTAL, BATTERY_CENTIVOLTS, SESSION_MINUTES_ATTR = 3, CYCLE_LITRES_ATTR, COLD_PERCENT_ATTR, HOT_PERCENT_ATTR,
+       SESSION_SECONDS_ATTR, TX_POWER_ATTR };
+#define DEFAULT_TX_DBM 8
+static int8_t tx_dbm = DEFAULT_TX_DBM;
+static void device_cluster_init(void);
 static uint32_t session_seconds;
 static uint16_t cycle_litres, session_minutes, closed_percent[METER_COUNT];
 ZB_ZCL_START_DECLARE_ATTRIB_LIST(device_attrs)
@@ -104,6 +114,8 @@ ZB_ZCL_START_DECLARE_ATTRIB_LIST(device_attrs)
 	ATTR(HOT_PERCENT_ATTR, ZB_ZCL_ATTR_TYPE_U16, READ, &closed_percent[HOT]),
 	ATTR(SESSION_MINUTES_ATTR, ZB_ZCL_ATTR_TYPE_U16, READ, &session_minutes),
 	ATTR(SESSION_SECONDS_ATTR, ZB_ZCL_ATTR_TYPE_U32, READ, &session_seconds),
+	ATTR(TX_POWER_ATTR, ZB_ZCL_ATTR_TYPE_S8,
+	     ZB_ZCL_ATTR_ACCESS_READ_WRITE | ZB_ZCL_ATTR_ACCESS_REPORTING, &tx_dbm),
 ZB_ZCL_FINISH_DECLARE_ATTRIB_LIST;
 
 #define IN_CLUSTER(id, attrs) {id, ARRAY_SIZE(attrs), attrs, SERVER, ZB_ZCL_MANUF_CODE_INVALID, NULL}
@@ -119,7 +131,8 @@ static zb_zcl_cluster_desc_t hot_clusters[] = {
 static zb_zcl_cluster_desc_t device_clusters[] = {
 	IN_CLUSTER(ZB_ZCL_CLUSTER_ID_BASIC, basic_attrs),
 	IN_CLUSTER(ZB_ZCL_CLUSTER_ID_POWER_CONFIG, power_attrs),
-	IN_CLUSTER(DEVICE_CLUSTER, device_attrs),
+	{DEVICE_CLUSTER, ARRAY_SIZE(device_attrs), device_attrs, SERVER,
+	 ZB_ZCL_MANUF_CODE_INVALID, device_cluster_init},
 	{ZB_ZCL_CLUSTER_ID_TIME, 0, NULL, CLIENT, ZB_ZCL_MANUF_CODE_INVALID, NULL},
 };
 
@@ -137,7 +150,7 @@ static ZB_AF_SIMPLE_DESC_TYPE(3, 1) device_desc = {
 #define METER_REPORT_COUNT 4
 ZBOSS_DEVICE_DECLARE_REPORTING_CTX(cold_reports, METER_REPORT_COUNT);
 ZBOSS_DEVICE_DECLARE_REPORTING_CTX(hot_reports, METER_REPORT_COUNT);
-ZBOSS_DEVICE_DECLARE_REPORTING_CTX(device_reports, 3);
+ZBOSS_DEVICE_DECLARE_REPORTING_CTX(device_reports, 4);
 ZB_AF_DECLARE_ENDPOINT_DESC(cold_ep, COLD_EP, ZB_AF_HA_PROFILE_ID, 0, NULL,
 	ARRAY_SIZE(cold_clusters), cold_clusters, (zb_af_simple_desc_1_1_t *)&cold_desc,
 	ARRAY_SIZE(cold_reports), cold_reports, 0, NULL);
@@ -209,6 +222,23 @@ const char *radio_status(void)
 	return labels[atomic_get(&network)];
 }
 
+static bool refresh_pending;
+
+static void refresh_attribute(uint8_t ep, uint16_t cluster, uint16_t attr)
+{
+	zb_zcl_reporting_info_t *info = zb_zcl_find_reporting_info(ep, cluster, SERVER, attr);
+	if (!info || info->direction != ZB_ZCL_CONFIGURE_REPORTING_SEND_REPORT ||
+	    info->u.send_info.max_interval == ZB_ZCL_REPORTING_NOT_NEEDED ||
+	    ZB_ZCL_GET_REPORTING_FLAG(info, ZB_ZCL_REPORTING_STOP)) {
+		return;
+	}
+	/* R23 check_delta_value() otherwise suppresses unchanged, already cached totals.
+	 * Let the reporting engine enforce minimum intervals and use existing bindings.
+	 */
+	ZB_ZCL_SET_REPORTING_FLAG(info, ZB_ZCL_REPORT_IS_FIRST);
+	zb_zcl_mark_attr_for_reporting(ep, cluster, SERVER, attr);
+}
+
 static void publish(zb_cb_param_t unused)
 {
 	int mv = battery_millivolts();
@@ -250,6 +280,18 @@ static void publish(zb_cb_param_t unused)
 	uint32_t combined = has_cycles ? session[COLD] + session[HOT] : UINT32_MAX;
 	if (last_total != combined) {
 		ZB_ZCL_SET_ATTRIBUTE(DEVICE_EP, DEVICE_CLUSTER, SERVER, LAST_TOTAL, (uint8_t *)&combined, ZB_FALSE);
+	}
+	if (refresh_pending && atomic_get(&network) == JOINED && ZB_JOINED()) {
+		refresh_pending = false;
+		for (uint8_t ep = COLD_EP; ep <= HOT_EP; ep++) {
+			refresh_attribute(ep, ZB_ZCL_CLUSTER_ID_METERING, 0);
+			refresh_attribute(ep, WATER_CLUSTER, PULSES);
+			refresh_attribute(ep, WATER_CLUSTER, LAST_LITRES);
+		}
+		refresh_attribute(DEVICE_EP, DEVICE_CLUSTER, LAST_TOTAL);
+		refresh_attribute(DEVICE_EP, DEVICE_CLUSTER, TX_POWER_ATTR);
+		refresh_attribute(DEVICE_EP, DEVICE_CLUSTER, BATTERY_CENTIVOLTS);
+		refresh_attribute(DEVICE_EP, ZB_ZCL_CLUSTER_ID_POWER_CONFIG, 0x20);
 	}
 }
 
@@ -374,6 +416,63 @@ static void queue_network_action(struct k_work *work)
 	}
 }
 
+/* Keep one owner for commissioning. The kernel deadline also runs when the
+ * stack callback never executes. No timeout ever clears network credentials.
+ */
+enum operation { IDLE, STARTUP, STEERING, TC_REJOIN, CANCELLING };
+static atomic_t operation;
+static int64_t operation_started;
+
+static void cancel_attempt(zb_cb_param_t unused)
+{
+	if (atomic_get(&operation) != CANCELLING) {
+		return;
+	}
+	zb_bufid_t buf = zb_buf_get_out();
+	if (buf) {
+		bdb_cancel_joining(buf);
+	}
+}
+
+static void commissioning_expired(struct k_timer *timer)
+{
+	atomic_val_t active = atomic_get(&operation);
+	if (active == IDLE) {
+		return;
+	}
+	if (active == CANCELLING) {
+		/* No cancellation or completion in the grace period. Recover a stuck
+		 * stack without starting a second scan or touching the meter journal.
+		 */
+		sys_reboot(SYS_REBOOT_COLD);
+		return;
+	}
+	if (atomic_cas(&operation, active, CANCELLING)) {
+		k_timer_start(timer, K_SECONDS(30), K_NO_WAIT);
+		/* bdb_cancel_joining only supports steering. Allow other operations
+		 * the same grace period to deliver a delayed completion.
+		 */
+		if (active == STEERING) {
+			zigbee_schedule_callback(cancel_attempt, 0);
+		}
+	}
+}
+
+static K_TIMER_DEFINE(commissioning_timer, commissioning_expired, NULL);
+
+static void begin_attempt(enum operation next)
+{
+	operation_started = k_uptime_get();
+	atomic_set(&operation, next);
+	k_timer_start(&commissioning_timer, K_MINUTES(10), K_NO_WAIT);
+}
+
+static void end_attempt(void)
+{
+	atomic_clear(&operation);
+	k_timer_stop(&commissioning_timer);
+}
+
 static void schedule_rejoin(unsigned int delay_s)
 {
 	rejoin_delay_s = delay_s;
@@ -385,11 +484,13 @@ static void set_network_state(enum network_state state)
 	if (atomic_set(&network, state) == state) {
 		return;
 	}
+	end_attempt();
 	k_work_cancel_delayable(&rejoin_work);
 	rejoin_delay_s = 0;
 	rejoin_mode = REJOIN_NORMAL;
 	ZB_SCHEDULE_APP_ALARM_CANCEL(request_time, 0);
 	if (state == JOINED) {
+		refresh_pending = true;
 		/* Joining restores the stack default poll interval. */
 		zb_zdo_pim_set_long_poll_interval(1000);
 		gpio_pin_set_dt(&led, 1);
@@ -402,7 +503,8 @@ static void set_network_state(enum network_state state)
 static void rejoin(zb_cb_param_t unused)
 {
 	enum network_state state = atomic_get(&network);
-	if (!rejoin_delay_s || (state != REJOINING && state != PAIRING)) {
+	if (atomic_get(&operation) != IDLE || !rejoin_delay_s ||
+	    (state != REJOINING && state != PAIRING)) {
 		return;
 	}
 	if (state == REJOINING && zb_bdb_is_factory_new()) {
@@ -414,12 +516,15 @@ static void rejoin(zb_cb_param_t unused)
 		rejoin_mode = REJOIN_TC_ACTIVE;
 		attempts++;
 		printk("Zigbee: trying Trust Center rejoin\n");
+		rejoin_delay_s = 300;
+		begin_attempt(TC_REJOIN);
 		zb_bdb_initiate_tc_rejoin(ZB_UNDEFINED_BUFFER);
-		schedule_rejoin(300);
 		return;
 	}
 	rejoin_mode = REJOIN_NORMAL;
+	begin_attempt(STEERING);
 	if (!bdb_start_top_level_commissioning(ZB_BDB_NETWORK_STEERING)) {
+		end_attempt();
 		printk("Zigbee: commissioning busy, retrying in %u s\n", rejoin_delay_s);
 		schedule_rejoin(rejoin_delay_s);
 		return;
@@ -429,7 +534,7 @@ static void rejoin(zb_cb_param_t unused)
 		gpio_pin_set_dt(&led, 1);
 		k_work_reschedule(&led_work, K_MSEC(300));
 	}
-	schedule_rejoin(MIN(rejoin_delay_s * 2, state == PAIRING ? 60U : 300U));
+	rejoin_delay_s = MIN(rejoin_delay_s * 2, state == PAIRING ? 60U : 300U);
 }
 
 static void remove_network(zb_cb_param_t unused)
@@ -441,12 +546,180 @@ static void remove_network(zb_cb_param_t unused)
 	zb_bdb_reset_via_local_action(0);
 }
 
+/* ZBOSS owns this state. Use one buffer for the full set/readback sequence.
+ * The persistent value stays unchanged until all scan channels agree. */
+static zb_bufid_t startup_signal;
+static int8_t committed_dbm;
+static bool applying_power;
+static unsigned int power_failures;
+static uint32_t verified_channels;
+static void apply_power(zb_cb_param_t unused);
+static void channel_set(zb_cb_param_t buf);
+static void channel_verified(zb_cb_param_t buf);
+
+static void power_expired(struct k_timer *timer)
+{
+	/* A lost runtime callback leaves a partial channel map. Restore from NVS. */
+	sys_reboot(SYS_REBOOT_COLD);
+}
+static K_TIMER_DEFINE(power_deadline, power_expired, NULL);
+
+static bool valid_power(int dbm)
+{
+	return dbm >= -8 && dbm <= 8 && dbm % 4 == 0;
+}
+
+static void print_tx_power(void)
+{
+	printk("TX power %d dBm, committed %d dBm, verified mask 0x%08x, %s\n",
+	       tx_dbm, committed_dbm, verified_channels, applying_power ? "pending" : "ready");
+}
+
+static void power_failed(zb_bufid_t buf)
+{
+	if (buf) {
+		zb_buf_free(buf);
+	}
+	printk("Zigbee: TX setup failed at mask 0x%08x\n", verified_channels);
+	if (++power_failures >= 3 && !startup_signal) {
+		/* Undo a partial change, including an unsuccessful NVS write. */
+		if (tx_dbm == committed_dbm) {
+			sys_reboot(SYS_REBOOT_COLD);
+			return;
+		}
+		tx_dbm = committed_dbm;
+		power_failures = 0;
+	}
+	/* The commissioning deadline also covers a stalled startup. */
+	if (ZB_SCHEDULE_APP_ALARM(apply_power, 0, ZB_TIME_ONE_SECOND) != RET_OK) {
+		sys_reboot(SYS_REBOOT_COLD);
+	}
+}
+
+static void set_channel(zb_bufid_t buf, unsigned int channel)
+{
+	while (channel <= 26 && !(CONFIG_ZIGBEE_CHANNEL_MASK & BIT(channel))) {
+		channel++;
+	}
+	if (channel <= 26) {
+		zb_tx_power_params_t *p = zb_buf_initial_alloc(buf, sizeof(*p));
+		p->page = ZB_CHANNEL_PAGE0_2_4_GHZ;
+		p->channel = channel;
+		p->tx_power = tx_dbm;
+		p->cb = channel_set;
+		if (ZB_SCHEDULE_APP_CALLBACK(zb_set_tx_power_async, buf) != RET_OK) {
+			power_failed(buf);
+		}
+		return;
+	}
+	if (tx_dbm != committed_dbm && journal_save_tx_power(tx_dbm)) {
+		power_failed(buf);
+		return;
+	}
+	zb_buf_free(buf);
+	committed_dbm = tx_dbm;
+	k_timer_stop(&power_deadline);
+	applying_power = false;
+	print_tx_power();
+	if (startup_signal) {
+		zb_bufid_t signal = startup_signal;
+		startup_signal = 0;
+		zigbee_default_signal_handler(signal);
+		zb_buf_free(signal);
+		atomic_set(&started, 1);
+	} else if (ZB_JOINED()) {
+		refresh_attribute(DEVICE_EP, DEVICE_CLUSTER, TX_POWER_ATTR);
+	}
+}
+
+static void channel_set(zb_cb_param_t buf)
+{
+	zb_tx_power_params_t *p = zb_buf_begin(buf);
+	if (p->status != RET_OK) {
+		power_failed(buf);
+		return;
+	}
+	p->cb = channel_verified;
+	p->tx_power = INT8_MIN;
+	if (ZB_SCHEDULE_APP_CALLBACK(zb_get_tx_power_async, buf) != RET_OK) {
+		power_failed(buf);
+	}
+}
+
+static void channel_verified(zb_cb_param_t buf)
+{
+	zb_tx_power_params_t *p = zb_buf_begin(buf);
+	if (p->status != RET_OK || p->tx_power != tx_dbm) {
+		power_failed(buf);
+		return;
+	}
+	verified_channels |= BIT(p->channel);
+	set_channel(buf, p->channel + 1);
+}
+
+static void apply_power(zb_cb_param_t unused)
+{
+	verified_channels = 0;
+	zb_bufid_t buf = zb_buf_get_out();
+	if (buf) {
+		set_channel(buf, 11);
+	} else {
+		power_failed(0);
+	}
+}
+
+static zb_ret_t check_power(zb_uint16_t attr, zb_uint8_t ep, zb_uint8_t *value)
+{
+	if (attr == TX_POWER_ATTR && (applying_power || !valid_power((int8_t)*value))) {
+		return RET_ERROR;
+	}
+	return RET_OK;
+}
+
+static void before_write(zb_uint8_t ep, zb_uint16_t attr, zb_uint8_t *value, zb_uint16_t manufacturer)
+{
+	if (attr == TX_POWER_ATTR && (int8_t)*value != tx_dbm) {
+		/* R23 copies the value after this hook. */
+		applying_power = true;
+		power_failures = 0;
+		k_timer_start(&power_deadline, K_SECONDS(30), K_NO_WAIT);
+		if (ZB_SCHEDULE_APP_CALLBACK(apply_power, 0) != RET_OK) {
+			power_failed(0);
+		}
+	}
+}
+
+static void device_cluster_init(void)
+{
+	ZB_ERROR_CHECK(zb_zcl_add_cluster_handlers(DEVICE_CLUSTER, SERVER, check_power,
+						  before_write, NULL));
+}
+
+static void set_local_power(zb_cb_param_t index)
+{
+	/* Exercise the same validation, write hook and reporting as a ZCL write. */
+	int8_t dbm = (int)index * 4 - 8;
+	zb_zcl_status_t result = zb_zcl_set_attr_val(DEVICE_EP, DEVICE_CLUSTER, SERVER,
+						    TX_POWER_ATTR, (uint8_t *)&dbm, ZB_TRUE);
+	if (result != ZB_ZCL_STATUS_SUCCESS) {
+		printk("Zigbee: TX write rejected (%d)\n", result);
+	}
+	print_tx_power();
+}
+
 static void print_network(zb_cb_param_t unused)
 {
 	printk("Zigbee: %s, factory new %d, joined %d, channel %u\n",
 	       radio_status(), zb_bdb_is_factory_new(), ZB_JOINED(), zb_get_current_channel());
-	printk("Last commissioning signal %u, result %d, attempts %u, retry delay %u s\n",
+	printk("Last commissioning signal %u, result %d, retries %u, retry delay %u s\n",
 	       last_signal, last_result, attempts, rejoin_delay_s);
+	static const char *const operations[] = {"idle", "startup", "steering", "TC rejoin", "cancelling"};
+	int active = atomic_get(&operation);
+	printk("Operation %s, elapsed %lld s, mask 0x%08x, sleepy end device\n",
+	       operations[active], active ? (k_uptime_get() - operation_started) / 1000 : 0LL,
+	       CONFIG_ZIGBEE_CHANNEL_MASK);
+	print_tx_power();
+	print_beacons();
 	if (atomic_get(&network) == JOINED && ZB_JOINED()) {
 		zb_uint16_t parent = zb_nwk_get_parent();
 		if (parent != ZB_UNKNOWN_SHORT_ADDR) {
@@ -462,11 +735,24 @@ static void print_network(zb_cb_param_t unused)
 static int cmd_zigbee(const struct shell *shell, size_t argc, char **argv)
 {
 	zb_callback_t action;
+	zb_cb_param_t param = 0;
 	if (argc == 1 || (argc == 2 && !strcmp(argv[1], "status"))) {
 		shell_print(shell, "Firmware %s, uptime %lld s, state %s, started %d, ready %d",
 			    FIRMWARE_VERSION, k_uptime_get() / 1000, radio_status(),
 			    (int)atomic_get(&started), (int)atomic_get(&ready));
 		action = print_network;
+	} else if (argc == 3 && !strcmp(argv[1], "tx")) {
+		static const char *const levels[] = {"-8", "-4", "0", "4", "8"};
+		size_t i = 0;
+		while (i < ARRAY_SIZE(levels) && strcmp(argv[2], levels[i])) {
+			i++;
+		}
+		if (i == ARRAY_SIZE(levels)) {
+			shell_error(shell, "Choose -8, -4, 0, 4 or 8 dBm.");
+			return -EINVAL;
+		}
+		param = i;
+		action = set_local_power;
 	} else if (argc == 3 && !strcmp(argv[1], "forget") && !strcmp(argv[2], "confirm")) {
 		action = remove_network;
 	} else if (argc == 2 && !strcmp(argv[1], "restart")) {
@@ -477,10 +763,10 @@ static int cmd_zigbee(const struct shell *shell, size_t argc, char **argv)
 		sys_reboot(SYS_REBOOT_COLD);
 		return 0;
 	} else {
-		shell_error(shell, "Use zigbee status, zigbee restart or zigbee forget confirm.");
+		shell_error(shell, "Use zigbee status, tx <dBm>, restart or forget confirm.");
 		return -EINVAL;
 	}
-	if (!atomic_get(&started) || zigbee_schedule_callback(action, 0) != RET_OK) {
+	if (!atomic_get(&started) || zigbee_schedule_callback(action, param) != RET_OK) {
 		shell_error(shell, "Zigbee unavailable or busy. Retry shortly.");
 		return -EAGAIN;
 	}
@@ -490,7 +776,7 @@ static int cmd_zigbee(const struct shell *shell, size_t argc, char **argv)
 	return 0;
 }
 
-SHELL_CMD_ARG_REGISTER(zigbee, NULL, "status | restart | forget confirm (erase pairing)", cmd_zigbee, 1, 2);
+SHELL_CMD_ARG_REGISTER(zigbee, NULL, "status | tx <dBm> | restart | forget confirm (erase pairing)", cmd_zigbee, 1, 2);
 
 void radio_button(bool down)
 {
@@ -523,6 +809,7 @@ static void handle_join_result(zb_zdo_app_signal_type_t sig, zb_ret_t result)
 	if (state == OFFLINE || state == LEAVING || state == RESET_PENDING) {
 		return;
 	}
+	end_attempt();
 	if (result == RET_OK && ZB_JOINED()) {
 		set_network_state(JOINED);
 #ifdef CONFIG_ZIGBEE_FOTA
@@ -536,6 +823,9 @@ static void handle_join_result(zb_zdo_app_signal_type_t sig, zb_ret_t result)
 		   state == REJOINING && result != RET_OK &&
 		   sig != ZB_BDB_SIGNAL_TC_REJOIN_DONE && rejoin_delay_s > 120) {
 		rejoin_mode = REJOIN_TC_NEXT;
+	}
+	if (atomic_get(&network) != JOINED) {
+		schedule_rejoin(rejoin_delay_s ? rejoin_delay_s : 5);
 	}
 	publish(0);
 }
@@ -555,9 +845,15 @@ void zboss_signal_handler(zb_cb_param_t buf)
 			zigbee_default_signal_handler(buf);
 		}
 	} else if (sig == ZB_ZDO_SIGNAL_SKIP_STARTUP) {
+		/* Nordic KRKNWK-22734: avoid a diagnostic wakeup every second. */
+		(void)ZB_SCHEDULE_APP_ALARM_CANCEL(zb_diag_core_watchdog, ZB_ALARM_ANY_PARAM);
 		set_network_state(zb_bdb_is_factory_new() ? PAIRING : REJOINING);
-		zigbee_default_signal_handler(buf);
-		atomic_set(&started, 1);
+		begin_attempt(STARTUP);
+		/* Hold the signal until every scan channel has been verified. */
+		startup_signal = buf;
+		applying_power = true;
+		apply_power(0);
+		return;
 	} else if (sig == ZB_ZDO_SIGNAL_LEAVE) {
 		if (result == RET_OK) {
 			zb_zdo_signal_leave_params_t *leave = ZB_ZDO_SIGNAL_GET_PARAMS(header, zb_zdo_signal_leave_params_t);
@@ -582,14 +878,20 @@ void zboss_signal_handler(zb_cb_param_t buf)
 		}
 	} else if (join_result) {
 		handle_join_result(sig, result);
-	} else if (sig != ZB_BDB_SIGNAL_STEERING_CANCELLED) {
+	} else if (sig == ZB_BDB_SIGNAL_STEERING_CANCELLED) {
+		if (atomic_get(&operation) == CANCELLING &&
+		    (result == RET_OK || result == RET_INVALID_STATE)) {
+			handle_join_result(sig, RET_ERROR);
+		}
+	} else {
 		zigbee_default_signal_handler(buf);
 		if (atomic_get(&network) == JOINED && (sig == ZB_NWK_SIGNAL_NO_ACTIVE_LINKS_LEFT || !ZB_JOINED())) {
 			set_network_state(REJOINING);
 		}
 	}
 	enum network_state state = atomic_get(&network);
-	if (atomic_get(&ready) && !rejoin_delay_s && (state == PAIRING || state == REJOINING)) {
+	if (atomic_get(&operation) == IDLE && !rejoin_delay_s &&
+	    (state == PAIRING || state == REJOINING)) {
 		schedule_rejoin(5);
 	}
 	if (buf) {
@@ -597,11 +899,27 @@ void zboss_signal_handler(zb_cb_param_t buf)
 	}
 }
 
+static void retry_start(struct k_work *work)
+{
+	radio_start();
+}
+static K_WORK_DELAYABLE_DEFINE(start_work, retry_start);
+
 void radio_start(void)
 {
+	int8_t saved;
+	int err = journal_read_tx_power(&saved);
+	if (err && err != -ENOENT && err != -EBADMSG) {
+		printk("Zigbee: TX storage unavailable (%d)\n", err);
+		k_work_reschedule(&start_work, K_SECONDS(10));
+		return;
+	}
+	tx_dbm = committed_dbm = !err && valid_power(saved) ? saved : DEFAULT_TX_DBM;
 	int reset = journal_take_network_reset();
 	if (reset < 0) {
 		printk("Zigbee: could not read or consume reset request (%d)\n", reset);
+		k_work_reschedule(&start_work, K_SECONDS(10));
+		return;
 	} else if (reset == 1) {
 		zigbee_erase_persistent_storage(ZB_TRUE);
 	}
@@ -616,5 +934,6 @@ void radio_start(void)
 	ZB_ZCL_REGISTER_DEVICE_CB(ota_command);
 #endif
 	zigbee_configure_sleepy_behavior(true);
+	begin_attempt(STARTUP);
 	zigbee_enable();
 }

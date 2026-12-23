@@ -44,7 +44,7 @@ Nordic specifies 13 kΩ typical for the internal pull-up, with a range of 11–1
 
 **USB bench use.** Starting with 1.0.9, a USB debug boot enables internal pull-ups on D8 and D9 so an unconnected module can be tested without floating meter inputs. This lasts until reset. Battery boots still require the external resistors.
 
-**Option for wiring without external resistors on battery.** Change the GPIO flags for both `hot_meter` and `cold_meter` to `(GPIO_ACTIVE_LOW | GPIO_PULL_UP)` in the board overlay. Build and flash that firmware before removing the two external resistors. Keep each reed connected between its signal pin and GND. Each closed reed will then draw about 254 µA. [Board overlay](../boards/xiao_ble_nrf52840_sense.overlay)
+**Option for wiring without external resistors on battery.** Change the GPIO flags for both `hot-gpios` and `cold-gpios` under `zephyr,user` to `(GPIO_ACTIVE_LOW | GPIO_PULL_UP)` in the board overlay. Build and flash that firmware before removing the two external resistors. Keep each reed connected between its signal pin and GND. Each closed reed will then draw about 254 µA. [Board overlay](../boards/xiao_ble_nrf52840_sense.overlay)
 
 ### External Zigbee button
 
@@ -54,7 +54,7 @@ Starting with firmware 1.0.8, the meter pairs and reconnects automatically. The 
 
 | Display | What the meter does |
 | --- | --- |
-| `pairing` | A new meter searches for an open network. Enable permit-join in Zigbee2MQTT. The green LED flashes on retries, which are at most a minute apart. |
+| `pairing` | A new meter searches for an open network. Enable joining on the intended network. The green LED flashes when a retry starts. The delay after a completed attempt is at most one minute. |
 | `rejoining` | The meter retries its saved network. Leave permit-join closed. After a failed attempt, the delay doubles from five seconds up to five minutes. Once the delay exceeds two minutes, the meter also tries a Trust Center rejoin. |
 | `joined` | The meter has joined the network. The green LED lights for one second on connection. |
 | `leaving` | Starting with 1.0.9, the meter waits for the stack to confirm removal. Leave the power on. |

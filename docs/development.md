@@ -101,3 +101,32 @@ The screen can go straight to 10 L if both edges arrive between refreshes.
 3. Leave both inputs steady. Two minutes after the last pulse, the firmware closes the session and requests a frame showing “Session complete”. The footer can still show “set reading” until you calibrate the dial.
 4. To measure consumption, disconnect USB and put a current logger in series with one battery lead. Record several minutes including quiet time, one pulse, and the final display refresh. Compare quiet current with both reeds open and with one reed held closed. Include radio polling and display refreshes when estimating average battery current. The e-paper retains its image even if the board loses power.
 5. With the LiPo still connected, plug USB into the computer. After the next refresh, the header should show `CHG USB` or `USB`. Production mode keeps the console off. Press onboard reset once with USB connected to enter debug mode, then run `power` and `meters`.
+
+## Firmware 1.0.11 recovery checks
+
+The USB-only and signed builds target XIAO BLE nRF52840 Sense with NCS 3.4.2 and R23 `c99ea1a`. The review used handbook revision `8baa3ec`. The meter stays a sleepy end device on channels 11–26.
+
+- D8 and D9 use independent 20 ms debounce timers and one 64-entry queue for timestamped edges. Meter storage and session timers run on a separate workqueue. USB `meters` shows pending and dropped edges. A nonzero dropped count means the physical readings need checking. The queue is volatile and cannot protect against power loss.
+- After transient GPIO or storage startup errors the device retries after 1, 2, 4, 8, 16, 32 and then 60 seconds. Valid queued edges wait for the journal. Zigbee startup waits until the reset request can be checked. A corrupt record stays intact for investigation.
+- The next commissioning retry waits for completion. An operation that stalls for ten minutes gets a 30-second grace period. Steering also gets a cancellation request. If the stack remains stuck the device restarts with saved credentials. Completed failed attempts continue with backoff. On joining, the device refreshes configured totals, sessions, counts and battery reports, respecting minimum intervals.
+- USB `zigbee status` shows the current operation and the eight most recent recognized legacy short-source beacons. Channel is sampled at dequeue, age is relative to that sample, and LQI and RSSI are local to the meter. Permit and end-device capacity are advertised bits. Enhanced or unfamiliar frames are skipped. Absence of a sample cannot prove an empty channel. The cached parent LQA is a different measurement.
+
+| Test | Result on 2026-12-23 |
+| --- | --- |
+| T01/T02/T09, partial bench | The bare USB module retained its 1.0.10 pairing after installing signed 1.0.11 and after another restart. Both times signal 6 succeeded with zero application retries. Channel 11 beacons showed joining closed, end-device capacity available, LQI 136 then 144 and RSSI −59 then −57 dBm. Both totals and counts matched the baseline. This was a saved-network test. |
+| T07/T13 host simulation | Missing startup completion, busy steering, cancellation, duplicate retries, late success, deliberate reset and one-time marker errors passed with simulated stack callbacks. |
+| T08 host simulation | Transient mount, read and write errors, both channels, a 64-edge backlog, repeated levels, session closure and overflow detection passed with simulated GPIO and storage. |
+| T11 host simulation | [ZHA checks](zha.md#offline-verification) passed with and without endpoint 4. |
+| T12 build | Both builds passed. The signed image, OTA payload, metadata and UF2 boundaries were verified. |
+
+**Pending hardware checks.** Exercise real reed pulses under scheduler load, verify battery sleep and idle polls, D7 timing, parent outage and replacement, and confirm fresh ZHA reports after recovery. For unchanged totals, observe unsolicited traffic before issuing reads. Check updates over Zigbee and interruption on a spare device. The USB installer test exercised a wired upgrade.
+
+## Firmware 1.0.12 transmit power
+
+The [ZHA power control](zha.md#transmit-power) uses endpoint 3, cluster 0xFC11, signed attribute 0x0008. The meter applies the saved setting before starting commissioning. It serializes ZBOSS set and get operations using one buffer and commits to journal key 3 after all configured channels match. Key 1 holds the meter record and key 2 holds the one-time network reset. The USB command uses the same local ZCL setter. Check the final `ready` line because a pending request can still fail. Three failed runtime attempts trigger a rollback to the committed setting. A stalled runtime update triggers a restart after 30 seconds.
+
+Bench results on 2026-12-23 with the bare XIAO Sense, USB power, NCS 3.4.2 and R23 c99ea1a cover ZB-RF-001, ZB-PWR-001, ZB-NVM-001 and ZB-LOG-001.
+
+- T02 and T14b, partial. Installed signed 1.0.12 over 1.0.11 by USB. ZBOSS readback matched −8, −4, 0, +4 and +8 dBm on channels 11–26. Rebooted at +4, restored +8 with `zigbee tx 8` and rebooted again. Both starts showed the saved level, mask 0x07fff800, channel 11, joining closed and zero retries by eight seconds. Cold stayed at 10,800 L and hot at 8,650 L.
+- T11 and T11a, partial. The console rejected 3 dBm and a repeated +4 request stayed ready. Offline ZHA tests covered entity discovery, signed reports and serialized writes for all five levels with both endpoint layouts. Both variants built and the installer, signature and OTA package passed checks.
+- Pending tests include live ZHA writes and reports, direct invalid ZCL writes, interrupted writes, fresh pairing, outage recovery, battery removal, actual RF output, supply voltage and charge per delivered report. The mask records stack readback during the last setup pass.

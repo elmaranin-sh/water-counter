@@ -1,7 +1,5 @@
 #include <errno.h>
 #include <string.h>
-#include <hal/nrf_gpio.h>
-#include <soc.h>
 #include <zephyr/drivers/flash.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/kvss/nvs.h>
@@ -21,6 +19,7 @@
 #define MAX_TIMEOUT_SECONDS 600U
 #define RECORD_ID 1
 #define NETWORK_RESET_ID 2
+#define TX_POWER_ID 3
 #define NETWORK_RESET_TOKEN 0x5a425253U
 
 static struct nvs_fs journal = {
@@ -34,6 +33,29 @@ static struct meter_state state;
 static int storage_status = -ENODEV;
 static int64_t deadline;
 static bool dirty;
+
+static struct k_work_q meter_queue;
+K_THREAD_STACK_DEFINE(meter_stack, 3072);
+
+struct edge {
+	int64_t time;
+	enum meter_channel channel;
+	bool closed;
+};
+
+struct contact {
+	struct gpio_callback callback;
+	struct k_timer debounce;
+	bool baseline;
+	bool level;
+	bool armed;
+};
+
+static struct contact inputs[METER_COUNT];
+static atomic_t dropped_edges;
+K_MSGQ_DEFINE(edges, sizeof(struct edge), 64, 8);
+static void drain_edges(struct k_work *work);
+static K_WORK_DEFINE(edge_work, drain_edges);
 
 static void service(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(service_work, service);
@@ -51,7 +73,7 @@ static int save(void)
 	dirty = result < 0;
 	if (dirty) {
 		printk("Meter journal write failed (%d)\n", (int)result);
-		k_work_reschedule(&service_work, K_SECONDS(1));
+		k_work_reschedule_for_queue(&meter_queue, &service_work, K_SECONDS(1));
 		return result;
 	}
 	radio_changed();
@@ -84,7 +106,7 @@ static void service(struct k_work *work)
 		save();
 	}
 	if (deadline && !dirty) {
-		k_work_reschedule(&service_work, K_MSEC(MAX(1, remaining)));
+		k_work_reschedule_for_queue(&meter_queue, &service_work, K_MSEC(MAX(1, remaining)));
 	}
 	k_mutex_unlock(&lock);
 }
@@ -123,23 +145,19 @@ BUILD_ASSERT(offsetof(struct meter_state_v3, litres_per_cycle) ==
 	     offsetof(struct meter_state, litres_per_cycle));
 
 static const struct gpio_dt_spec contacts[METER_COUNT] = {
-	[COLD] = GPIO_DT_SPEC_GET(DT_NODELABEL(cold_meter), gpios),
-	[HOT] = GPIO_DT_SPEC_GET(DT_NODELABEL(hot_meter), gpios),
+	[COLD] = GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), cold_gpios),
+	[HOT] = GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), hot_gpios),
 };
 
-static int meter_init(void)
+static int restore(void)
 {
-	if (power_booted_on_usb()) {
-		/* Keep disconnected bench inputs open. Preserve gpio-keys' edge triggers. */
-		const nrf_gpio_pin_pull_t pull = NRF_GPIO_PIN_PULLUP;
-		nrf_gpio_reconfigure(NRF_DT_GPIOS_TO_PSEL(DT_NODELABEL(hot_meter), gpios),
-				     NULL, NULL, &pull, NULL, NULL);
-		nrf_gpio_reconfigure(NRF_DT_GPIOS_TO_PSEL(DT_NODELABEL(cold_meter), gpios),
-				     NULL, NULL, &pull, NULL, NULL);
-	}
-	int err = nvs_mount(&journal);
-	if (err) {
-		return err;
+	static bool mounted;
+	if (!mounted) {
+		int err = nvs_mount(&journal);
+		if (err) {
+			return err;
+		}
+		mounted = true;
 	}
 	union {
 		struct meter_state current;
@@ -208,15 +226,14 @@ static int meter_init(void)
 	}
 	for (int i = 0; i < METER_COUNT; i++) {
 		struct meter_cycle *cycle = &state.cycle[i];
-		int closed = gpio_pin_get_dt(&contacts[i]);
+		bool closed = inputs[i].baseline;
 		/* A matching contact can resume the saved cycle after a restart. */
-		if (closed != 0 || !cycle->litres) {
-			struct meter_cycle baseline = {.anchored = closed == 1};
+		if (closed || !cycle->litres) {
+			struct meter_cycle baseline = {.anchored = closed};
 			needs_save |= cycle->anchored != baseline.anchored || cycle->litres != 0;
 			*cycle = baseline;
 		}
 	}
-	storage_status = 0;
 	if (state.session_active) {
 		close_session();
 		needs_save = true;
@@ -227,9 +244,127 @@ static int meter_init(void)
 	return 0;
 }
 
+/* Timer expiry only samples GPIO and enqueues the edge. Never wait for flash,
+ * USB or a Zigbee callback here. Each channel has its own debounce window.
+ */
+static void sample_contact(struct k_timer *timer)
+{
+	struct contact *in = CONTAINER_OF(timer, struct contact, debounce);
+	enum meter_channel channel = in - inputs;
+	int level = gpio_pin_get_dt(&contacts[channel]);
+	if (level < 0) {
+		k_timer_start(timer, K_MSEC(20), K_NO_WAIT);
+		return;
+	}
+	if (in->level == level) {
+		return;
+	}
+	in->level = level;
+	struct edge edge = {.time = k_uptime_get(), .channel = channel, .closed = level};
+	if (k_msgq_put(&edges, &edge, K_NO_WAIT)) {
+		atomic_inc(&dropped_edges);
+	}
+	k_work_submit_to_queue(&meter_queue, &edge_work);
+}
+
+static void contact_changed(const struct device *port, struct gpio_callback *cb, uint32_t pins)
+{
+	struct contact *in = CONTAINER_OF(cb, struct contact, callback);
+	k_timer_start(&in->debounce, K_MSEC(20), K_NO_WAIT);
+}
+
+static int arm_contact(int i)
+{
+	struct contact *in = &inputs[i];
+	const struct gpio_dt_spec *pin = &contacts[i];
+	if (in->armed) {
+		return 0;
+	}
+	if (!gpio_is_ready_dt(pin)) {
+		return -ENODEV;
+	}
+	int err = gpio_pin_configure_dt(pin, GPIO_INPUT | (power_booted_on_usb() ? GPIO_PULL_UP : 0));
+	if (err) {
+		return err;
+	}
+	k_busy_wait(20);
+	int level = gpio_pin_get_dt(pin);
+	if (level < 0) {
+		return level;
+	}
+	in->level = in->baseline = level;
+	k_timer_init(&in->debounce, sample_contact, NULL);
+	gpio_init_callback(&in->callback, contact_changed, BIT(pin->pin));
+	err = gpio_add_callback(pin->port, &in->callback);
+	if (err) {
+		return err;
+	}
+	err = gpio_pin_interrupt_configure_dt(pin, GPIO_INT_EDGE_BOTH);
+	if (err) {
+		gpio_remove_callback(pin->port, &in->callback);
+		return err;
+	}
+	in->armed = true;
+	/* Cover a change between initial sampling and interrupt enable. */
+	k_timer_start(&in->debounce, K_MSEC(20), K_NO_WAIT);
+	return 0;
+}
+
+static void restore_work_handler(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(restore_work, restore_work_handler);
+
+static void restore_work_handler(struct k_work *work)
+{
+	static int delay_s = 1;
+	k_mutex_lock(&lock, K_FOREVER);
+	int err = arm_contact(COLD);
+	if (!err) {
+		err = arm_contact(HOT);
+	}
+	if (!err) {
+		err = restore();
+	}
+	storage_status = err;
+	k_mutex_unlock(&lock);
+	if (err) {
+		printk("Meter startup failed (%d), retry in %d s\n", err, delay_s);
+		k_work_reschedule_for_queue(&meter_queue, &restore_work, K_SECONDS(delay_s));
+		delay_s = MIN(delay_s * 2, 60);
+		return;
+	}
+	k_work_submit_to_queue(&meter_queue, &edge_work);
+	display_request();
+	radio_changed();
+}
+
+static int meter_init(void)
+{
+	k_work_queue_start(&meter_queue, meter_stack, K_THREAD_STACK_SIZEOF(meter_stack), 1, NULL);
+	restore_work_handler(NULL);
+	return 0;
+}
+
 SYS_INIT(meter_init, APPLICATION, 95);
 
 /* A separate journal key survives a power cycle without changing the meter record. */
+int journal_read_tx_power(int8_t *dbm)
+{
+	k_mutex_lock(&lock, K_FOREVER);
+	ssize_t len = storage_status ? storage_status :
+		nvs_read(&journal, TX_POWER_ID, dbm, sizeof(*dbm));
+	k_mutex_unlock(&lock);
+	return len == sizeof(*dbm) ? 0 : (len < 0 ? (int)len : -EBADMSG);
+}
+
+int journal_save_tx_power(int8_t dbm)
+{
+	k_mutex_lock(&lock, K_FOREVER);
+	ssize_t len = storage_status ? storage_status :
+		nvs_write(&journal, TX_POWER_ID, &dbm, sizeof(dbm));
+	k_mutex_unlock(&lock);
+	return len < 0 ? (int)len : 0;
+}
+
 int journal_request_network_reset(void)
 {
 	const uint32_t token = NETWORK_RESET_TOKEN;
@@ -359,31 +494,24 @@ int meter_set_timeout_seconds(uint32_t seconds)
 			if (now < deadline) {
 				deadline += ((int64_t)seconds - previous) * 1000;
 			}
-			k_work_reschedule(&service_work, K_MSEC(MAX(0, deadline - k_uptime_get())));
+			k_work_reschedule_for_queue(&meter_queue, &service_work, K_MSEC(MAX(0, deadline - k_uptime_get())));
 		}
 	}
 	k_mutex_unlock(&lock);
 	return err;
 }
 
-static void input_changed(struct input_event *event, void *unused)
+static void record_edge(const struct edge *edge)
 {
-	if (event->code == INPUT_BTN_2) {
-		radio_button(event->value != 0);
-		return;
-	}
-	if (storage_status || (event->code != INPUT_BTN_0 && event->code != INPUT_BTN_1)) {
-		return;
-	}
-	enum meter_channel channel = event->code == INPUT_BTN_0 ? HOT : COLD;
+	enum meter_channel channel = edge->channel;
 	k_mutex_lock(&lock, K_FOREVER);
-	int64_t now = k_uptime_get();
+	int64_t now = edge->time;
 	if (deadline && now >= deadline) {
 		close_session();
 	}
 	struct meter_cycle *cycle = &state.cycle[channel];
-	bool completed = event->value && cycle->anchored && cycle->litres;
-	if (!event->value) {
+	bool completed = edge->closed && cycle->anchored && cycle->litres;
+	if (!edge->closed) {
 		cycle->litres = state.litres_per_cycle;
 		cycle->closed_percent = state.closed_percent[channel];
 		state.active_cl[channel] += (uint32_t)cycle->litres * cycle->closed_percent;
@@ -404,7 +532,7 @@ static void input_changed(struct input_event *event, void *unused)
 	deadline = now + timeout_ms;
 	int err = save();
 	if (!err) {
-		k_work_reschedule(&service_work, K_MSEC(timeout_ms));
+		k_work_reschedule_for_queue(&meter_queue, &service_work, K_MSEC(MAX(0, deadline - k_uptime_get())));
 	}
 	uint64_t cold_cl = state.active_cl[COLD], hot_cl = state.active_cl[HOT];
 	k_mutex_unlock(&lock);
@@ -414,12 +542,34 @@ static void input_changed(struct input_event *event, void *unused)
 		meter_format_session_litres(cold, sizeof(cold), cold_cl);
 		meter_format_session_litres(hot, sizeof(hot), hot_cl);
 		printk("%s %s | session: cold %s L, hot %s L | full cycles +%u\n",
-		       channel == HOT ? "Hot" : "Cold", event->value ? "closed" : "opened",
+		       channel == HOT ? "Hot" : "Cold", edge->closed ? "closed" : "opened",
 		       cold, hot, completed ? 1U : 0U);
 	}
 }
 
-INPUT_CALLBACK_DEFINE(WATER_METERS, input_changed, NULL);
+static void drain_edges(struct k_work *work)
+{
+	/* Until restore succeeds the queue retains the original timestamps. */
+	k_mutex_lock(&lock, K_FOREVER);
+	int err = storage_status;
+	k_mutex_unlock(&lock);
+	if (err) {
+		return;
+	}
+	struct edge edge;
+	while (!k_msgq_get(&edges, &edge, K_NO_WAIT)) {
+		record_edge(&edge);
+	}
+}
+
+static void button_changed(struct input_event *event, void *unused)
+{
+	if (event->code == INPUT_BTN_2) {
+		radio_button(event->value != 0);
+	}
+}
+
+INPUT_CALLBACK_DEFINE(WATER_METERS, button_changed, NULL);
 
 int meter_parse_reading(const char *text, uint32_t *litres)
 {
@@ -449,6 +599,8 @@ int meter_parse_reading(const char *text, uint32_t *litres)
 
 static int cmd_meters(const struct shell *shell, size_t argc, char **argv)
 {
+	shell_print(shell, "Input queue: %u pending, %ld dropped",
+		    k_msgq_num_used_get(&edges), (long)atomic_get(&dropped_edges));
 	struct meter_state snap;
 	int err = meter_snapshot(&snap);
 	if (err || !device_is_ready(WATER_METERS)) {

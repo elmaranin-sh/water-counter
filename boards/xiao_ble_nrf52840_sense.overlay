@@ -60,6 +60,8 @@
 	};
 	zephyr,user {
 		io-channels = <&adc 7>;
+		hot-gpios = <&xiao_d 8 GPIO_ACTIVE_LOW>;
+		cold-gpios = <&xiao_d 9 GPIO_ACTIVE_LOW>;
 		battery-ocv-microvolt = <BATTERY_OCV_CURVE_LITHIUM_ION_POLYMER_DEFAULT>;
 		battery-enable-gpios = <&gpio0 14 (GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN)>;
 		charge-status-gpios = <&gpio0 17 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
@@ -71,16 +73,6 @@
 		network_button: button {
 			gpios = <&xiao_d 7 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
 			zephyr,code = <INPUT_BTN_2>;
-		};
-
-		hot_meter: hot {
-			gpios = <&xiao_d 8 GPIO_ACTIVE_LOW>;
-			zephyr,code = <INPUT_BTN_0>;
-		};
-
-		cold_meter: cold {
-			gpios = <&xiao_d 9 GPIO_ACTIVE_LOW>;
-			zephyr,code = <INPUT_BTN_1>;
 		};
 	};
 
