@@ -11,7 +11,7 @@ umask 077
 mkdir -p .keys
 key=".keys/bench.pem"
 test -e "$key" || python3 "$ZEPHYR_BASE/../bootloader/mcuboot/scripts/imgtool.py" keygen -t ecdsa-p256 -k "$key"
-python3 ota/build.py 1.0.4 "$key"
+python3 ota/build.py 1.0.10 "$key"
 ```
 
 The nRF Connect extension uses two build directories. `build-ota/` holds the OTA build and `build-zigbee/` holds the USB-only build. Run `ota/build.py` to package a release after editing or building in the IDE. Use a higher version for each new release.

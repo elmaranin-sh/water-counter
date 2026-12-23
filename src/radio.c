@@ -1,14 +1,17 @@
+#include <errno.h>
+#include <string.h>
 #include <zephyr/app_version.h>
 #include <zephyr/bindesc.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/kernel.h>
+#include <zephyr/shell/shell.h>
 #include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/reboot.h>
 #include <zboss_api.h>
 #include <zb_nrf_platform.h>
 #include <zigbee/zigbee_app_utils.h>
 #ifdef CONFIG_ZIGBEE_FOTA
 #include <zephyr/dfu/mcuboot.h>
-#include <zephyr/sys/reboot.h>
 #include <zigbee/zigbee_fota.h>
 #endif
 #include "meter.h"
@@ -184,8 +187,10 @@ static void confirm_meter_image(void)
 ZBOSS_DECLARE_DEVICE_CTX_3_EP(meter_ctx, cold_ep, hot_ep, device_ep);
 #endif
 
-enum network_state { OFFLINE, PAIRING, REJOINING, JOINED };
-static atomic_t ready, network;
+enum network_state { OFFLINE, PAIRING, REJOINING, JOINED, LEAVING, RESET_PENDING };
+static atomic_t started, ready, network;
+static unsigned int last_signal, attempts;
+static int last_result;
 static unsigned int rejoin_delay_s;
 static enum { REJOIN_NORMAL, REJOIN_TC_NEXT, REJOIN_TC_ACTIVE } rejoin_mode;
 static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(DT_ALIAS(led1), gpios);
@@ -198,6 +203,8 @@ const char *radio_status(void)
 	static const char *const labels[] = {
 		[OFFLINE] = "offline", [PAIRING] = "pairing",
 		[REJOINING] = "rejoining", [JOINED] = "joined",
+		[LEAVING] = "leaving",
+		[RESET_PENDING] = "reset pending",
 	};
 	return labels[atomic_get(&network)];
 }
@@ -383,6 +390,8 @@ static void set_network_state(enum network_state state)
 	rejoin_mode = REJOIN_NORMAL;
 	ZB_SCHEDULE_APP_ALARM_CANCEL(request_time, 0);
 	if (state == JOINED) {
+		/* Joining restores the stack default poll interval. */
+		zb_zdo_pim_set_long_poll_interval(1000);
 		gpio_pin_set_dt(&led, 1);
 		k_work_reschedule(&led_work, K_SECONDS(1));
 		request_time(0);
@@ -403,6 +412,7 @@ static void rejoin(zb_cb_param_t unused)
 	}
 	if (rejoin_mode == REJOIN_TC_NEXT) {
 		rejoin_mode = REJOIN_TC_ACTIVE;
+		attempts++;
 		printk("Zigbee: trying Trust Center rejoin\n");
 		zb_bdb_initiate_tc_rejoin(ZB_UNDEFINED_BUFFER);
 		schedule_rejoin(300);
@@ -414,6 +424,7 @@ static void rejoin(zb_cb_param_t unused)
 		schedule_rejoin(rejoin_delay_s);
 		return;
 	}
+	attempts++;
 	if (state == PAIRING) {
 		gpio_pin_set_dt(&led, 1);
 		k_work_reschedule(&led_work, K_MSEC(300));
@@ -423,13 +434,67 @@ static void rejoin(zb_cb_param_t unused)
 
 static void remove_network(zb_cb_param_t unused)
 {
-	set_network_state(OFFLINE);
+	if (atomic_get(&network) == LEAVING || atomic_get(&network) == RESET_PENDING) {
+		return;
+	}
+	set_network_state(LEAVING);
 	zb_bdb_reset_via_local_action(0);
 }
 
+static void print_network(zb_cb_param_t unused)
+{
+	printk("Zigbee: %s, factory new %d, joined %d, channel %u\n",
+	       radio_status(), zb_bdb_is_factory_new(), ZB_JOINED(), zb_get_current_channel());
+	printk("Last commissioning signal %u, result %d, attempts %u, retry delay %u s\n",
+	       last_signal, last_result, attempts, rejoin_delay_s);
+	if (atomic_get(&network) == JOINED && ZB_JOINED()) {
+		zb_uint16_t parent = zb_nwk_get_parent();
+		if (parent != ZB_UNKNOWN_SHORT_ADDR) {
+			zb_uint8_t lqa = 0;
+			zb_int8_t rssi = 0;
+			zb_zdo_get_diag_data(parent, &lqa, &rssi);
+			printk("Cached parent link at meter: LQA %u, RSSI %d dBm, age unknown\n",
+			       lqa, rssi);
+		}
+	}
+}
+
+static int cmd_zigbee(const struct shell *shell, size_t argc, char **argv)
+{
+	zb_callback_t action;
+	if (argc == 1 || (argc == 2 && !strcmp(argv[1], "status"))) {
+		shell_print(shell, "Firmware %s, uptime %lld s, state %s, started %d, ready %d",
+			    FIRMWARE_VERSION, k_uptime_get() / 1000, radio_status(),
+			    (int)atomic_get(&started), (int)atomic_get(&ready));
+		action = print_network;
+	} else if (argc == 3 && !strcmp(argv[1], "forget") && !strcmp(argv[2], "confirm")) {
+		action = remove_network;
+	} else if (argc == 2 && !strcmp(argv[1], "restart")) {
+		if (atomic_get(&network) == LEAVING) {
+			shell_error(shell, "Wait for the network leave to complete.");
+			return -EBUSY;
+		}
+		sys_reboot(SYS_REBOOT_COLD);
+		return 0;
+	} else {
+		shell_error(shell, "Use zigbee status, zigbee restart or zigbee forget confirm.");
+		return -EINVAL;
+	}
+	if (!atomic_get(&started) || zigbee_schedule_callback(action, 0) != RET_OK) {
+		shell_error(shell, "Zigbee unavailable or busy. Retry shortly.");
+		return -EAGAIN;
+	}
+	if (action == remove_network) {
+		shell_print(shell, "Removal requested. Check zigbee status before restarting.");
+	}
+	return 0;
+}
+
+SHELL_CMD_ARG_REGISTER(zigbee, NULL, "status | restart | forget confirm (erase pairing)", cmd_zigbee, 1, 2);
+
 void radio_button(bool down)
 {
-	if (!atomic_get(&ready)) {
+	if (!atomic_get(&started)) {
 		return;
 	}
 	if (down) {
@@ -449,11 +514,13 @@ void radio_button(bool down)
 
 static void handle_join_result(zb_zdo_app_signal_type_t sig, zb_ret_t result)
 {
+	last_signal = sig;
+	last_result = result;
 	atomic_set(&ready, 1);
 	printk("Zigbee: signal %u, result %d, joined %d, factory new %d\n",
 	       (unsigned int)sig, result, ZB_JOINED(), zb_bdb_is_factory_new());
 	enum network_state state = atomic_get(&network);
-	if (state == OFFLINE) {
+	if (state == OFFLINE || state == LEAVING || state == RESET_PENDING) {
 		return;
 	}
 	if (result == RET_OK && ZB_JOINED()) {
@@ -483,17 +550,34 @@ void zboss_signal_handler(zb_cb_param_t buf)
 #ifdef CONFIG_ZIGBEE_FOTA
 	zigbee_fota_signal_handler(buf);
 #endif
-	if (sig == ZB_ZDO_SIGNAL_SKIP_STARTUP) {
+	if (atomic_get(&network) == RESET_PENDING) {
+		if (sig == ZB_COMMON_SIGNAL_CAN_SLEEP) {
+			zigbee_default_signal_handler(buf);
+		}
+	} else if (sig == ZB_ZDO_SIGNAL_SKIP_STARTUP) {
 		set_network_state(zb_bdb_is_factory_new() ? PAIRING : REJOINING);
 		zigbee_default_signal_handler(buf);
+		atomic_set(&started, 1);
 	} else if (sig == ZB_ZDO_SIGNAL_LEAVE) {
 		if (result == RET_OK) {
 			zb_zdo_signal_leave_params_t *leave = ZB_ZDO_SIGNAL_GET_PARAMS(header, zb_zdo_signal_leave_params_t);
 			printk("Zigbee: left network, type %u\n", (unsigned int)leave->leave_type);
 			if (leave->leave_type == ZB_NWK_LEAVE_TYPE_RESET) {
 				set_network_state(OFFLINE);
-			} else if (atomic_get(&network) == JOINED) {
+			} else if (atomic_get(&network) == JOINED || atomic_get(&network) == LEAVING) {
 				set_network_state(REJOINING);
+			}
+		} else if (atomic_get(&network) == LEAVING) {
+			printk("Zigbee: leave failed, result %d\n", result);
+			/* A disconnected device can fail its local leave. Only an explicit
+			 * D7 hold or confirmed USB request can enter LEAVING.
+			 */
+			if (!ZB_JOINED() && !journal_request_network_reset()) {
+				set_network_state(RESET_PENDING);
+				printk("Zigbee: reset pending. Restart to clear Zigbee storage once.\n");
+			} else {
+				printk("Zigbee: reset not scheduled\n");
+				set_network_state(ZB_JOINED() ? JOINED : REJOINING);
 			}
 		}
 	} else if (join_result) {
@@ -515,6 +599,12 @@ void zboss_signal_handler(zb_cb_param_t buf)
 
 void radio_start(void)
 {
+	int reset = journal_take_network_reset();
+	if (reset < 0) {
+		printk("Zigbee: could not read or consume reset request (%d)\n", reset);
+	} else if (reset == 1) {
+		zigbee_erase_persistent_storage(ZB_TRUE);
+	}
 	ZB_ZCL_SET_STRING_VAL(date_code, BINDESC_GET_STR(build_date_string), sizeof(date_code) - 1);
 	gpio_pin_configure_dt(&led, GPIO_OUTPUT_INACTIVE);
 	ZB_AF_REGISTER_DEVICE_CTX(&meter_ctx);
@@ -526,6 +616,5 @@ void radio_start(void)
 	ZB_ZCL_REGISTER_DEVICE_CB(ota_command);
 #endif
 	zigbee_configure_sleepy_behavior(true);
-	zb_zdo_pim_set_long_poll_interval(1000);
 	zigbee_enable();
 }

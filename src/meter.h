@@ -38,6 +38,8 @@ struct meter_state {
 void meter_format_session_litres(char *text, size_t size, uint64_t cl);
 uint64_t meter_litres(const struct dial *dial);
 int meter_snapshot(struct meter_state *out);
+int journal_request_network_reset(void);
+int journal_take_network_reset(void);
 int meter_parse_reading(const char *text, uint32_t *litres);
 enum meter_setting { LITRES_PER_CYCLE, COLD_CLOSED_PERCENT, HOT_CLOSED_PERCENT };
 int meter_set_timeout_seconds(uint32_t seconds);

@@ -42,7 +42,9 @@ A pull-up connects an input pin to 3V3 through a resistor. With the switch open,
 
 Nordic specifies 13 kΩ typical for the internal pull-up, with a range of 11–16 kΩ. The button draws that current only while held. A water meter can stop with its reed closed for hours. Both closed reeds together draw about 66 µA with the fitted 100 kΩ resistors. [Nordic GPIO electrical specification](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/gpio.html)
 
-**Option for wiring without external resistors.** D8 and D9 can use the same internal pull-ups as D7 and still wake the CPU. The current firmware leaves both meter pull-ups disabled. To use internal pull-ups, change the GPIO flags for both `hot_meter` and `cold_meter` to `(GPIO_ACTIVE_LOW | GPIO_PULL_UP)` in the board overlay. Build and flash that firmware before removing the two external resistors. Keep each reed connected between its signal pin and GND. Each closed reed will then draw about 254 µA. [Board overlay](../boards/xiao_ble_nrf52840_sense.overlay)
+**USB bench use.** Starting with 1.0.9, a USB debug boot enables internal pull-ups on D8 and D9 so an unconnected module can be tested without floating meter inputs. This lasts until reset. Battery boots still require the external resistors.
+
+**Option for wiring without external resistors on battery.** Change the GPIO flags for both `hot_meter` and `cold_meter` to `(GPIO_ACTIVE_LOW | GPIO_PULL_UP)` in the board overlay. Build and flash that firmware before removing the two external resistors. Keep each reed connected between its signal pin and GND. Each closed reed will then draw about 254 µA. [Board overlay](../boards/xiao_ble_nrf52840_sense.overlay)
 
 ### External Zigbee button
 
@@ -55,7 +57,11 @@ Starting with firmware 1.0.8, the meter pairs and reconnects automatically. The 
 | `pairing` | A new meter searches for an open network. Enable permit-join in Zigbee2MQTT. The green LED flashes on retries, which are at most a minute apart. |
 | `rejoining` | The meter retries its saved network. Leave permit-join closed. After a failed attempt, the delay doubles from five seconds up to five minutes. Once the delay exceeds two minutes, the meter also tries a Trust Center rejoin. |
 | `joined` | The meter has joined the network. The green LED lights for one second on connection. |
+| `leaving` | Starting with 1.0.9, the meter waits for the stack to confirm removal. Leave the power on. |
+| `reset pending` | Starting with 1.0.10, a deliberate removal failed while disconnected. Restart once to clear Zigbee storage and start pairing. |
 | `offline` | After removal, the meter waits for the next boot before it searches for an open network. |
+
+[Move to another network without D7 using USB](development.md#move-to-another-zigbee-network-over-usb).
 
 To remove the meter from the network, hold D7 until the green LED lights steadily at 10 seconds, then release it. This clears the Zigbee network settings and preserves meter readings and calibration. Short presses have no effect. To pair again, enable permit-join on the intended network and restart the meter.
 

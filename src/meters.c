@@ -1,5 +1,7 @@
 #include <errno.h>
 #include <string.h>
+#include <hal/nrf_gpio.h>
+#include <soc.h>
 #include <zephyr/drivers/flash.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/kvss/nvs.h>
@@ -18,6 +20,8 @@
 #define DEFAULT_TIMEOUT_SECONDS 120
 #define MAX_TIMEOUT_SECONDS 600U
 #define RECORD_ID 1
+#define NETWORK_RESET_ID 2
+#define NETWORK_RESET_TOKEN 0x5a425253U
 
 static struct nvs_fs journal = {
 	.flash_device = PARTITION_DEVICE(meter_journal),
@@ -125,6 +129,14 @@ static const struct gpio_dt_spec contacts[METER_COUNT] = {
 
 static int meter_init(void)
 {
+	if (power_booted_on_usb()) {
+		/* Keep disconnected bench inputs open. Preserve gpio-keys' edge triggers. */
+		const nrf_gpio_pin_pull_t pull = NRF_GPIO_PIN_PULLUP;
+		nrf_gpio_reconfigure(NRF_DT_GPIOS_TO_PSEL(DT_NODELABEL(hot_meter), gpios),
+				     NULL, NULL, &pull, NULL, NULL);
+		nrf_gpio_reconfigure(NRF_DT_GPIOS_TO_PSEL(DT_NODELABEL(cold_meter), gpios),
+				     NULL, NULL, &pull, NULL, NULL);
+	}
 	int err = nvs_mount(&journal);
 	if (err) {
 		return err;
@@ -216,6 +228,35 @@ static int meter_init(void)
 }
 
 SYS_INIT(meter_init, APPLICATION, 95);
+
+/* A separate journal key survives a power cycle without changing the meter record. */
+int journal_request_network_reset(void)
+{
+	const uint32_t token = NETWORK_RESET_TOKEN;
+	k_mutex_lock(&lock, K_FOREVER);
+	ssize_t result = storage_status ? storage_status :
+		nvs_write(&journal, NETWORK_RESET_ID, &token, sizeof(token));
+	k_mutex_unlock(&lock);
+	return result < 0 ? result : 0;
+}
+
+int journal_take_network_reset(void)
+{
+	uint32_t token;
+	k_mutex_lock(&lock, K_FOREVER);
+	ssize_t len = storage_status ? storage_status :
+		nvs_read(&journal, NETWORK_RESET_ID, &token, sizeof(token));
+	int result = 0;
+	if (len == sizeof(token) && token == NETWORK_RESET_TOKEN) {
+		/* Consume before starting ZBOSS so the next boot retains the new pairing. */
+		int err = nvs_delete(&journal, NETWORK_RESET_ID);
+		result = err ? err : 1;
+	} else if (len != -ENOENT) {
+		result = len < 0 ? len : -EIO;
+	}
+	k_mutex_unlock(&lock);
+	return result;
+}
 
 void meter_format_session_litres(char *text, size_t size, uint64_t cl)
 {
