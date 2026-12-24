@@ -1,0 +1,46 @@
+type: markdown
+card_size: 8
+content: |
+  {%- set meter = '' -%}
+  {%- set devices = [device_id(meter)] if meter else integration_entities('zha')
+      | select('is_device_attr', 'model', 'XIAO-WaterDual')
+      | map('device_id') | unique | list -%}
+  {%- if devices | count != 1 or not devices[0] -%}
+  Set `meter` in the card to the entity ID of this meter’s cold water sensor.
+  {%- else -%}
+  {%- set entities = expand(device_entities(devices[0]))
+      | selectattr('domain', 'in', ['sensor', 'number']) | list -%}
+  {%- macro value(label, domain='sensor') -%}
+    {%- for item in entities if item.domain == domain and (item.name | lower).endswith(label) and is_number(item.state) -%}
+      {{- item.state -}}
+    {%- endfor -%}
+  {%- endmacro -%}
+  {%- macro volume(litres) -%}
+    {{- '%.3f m³' | format(litres / 1000) if litres is not none else '—' -}}
+  {%- endmacro -%}
+  {%- set rate = value('litres per cycle', 'number') | int(none) -%}
+  {%- for side, icon in [('cold', 'snowflake'), ('hot', 'fire')] %}
+  {%- set total = value(side ~ ' water') | float(none) %}
+  {%- set pulses = (value(side ~ ' water pulses') or value(side ~ ' pulses')) | int(none) %}
+  {%- set used = pulses * rate if pulses is not none and rate else none %}
+  {%- set current = (total * 1000) | round | int if total is not none else none %}
+  {%- set initial = current - used if current is not none and used is not none and current >= used else none %}
+  ### <ha-icon icon="mdi:{{ icon }}"></ha-icon> {{ side | title }} water
+
+  Reading | Volume
+  :-- | --:
+  Initial | {{ volume(initial) }}
+  {{ pulses if pulses is not none else '—' }} pulses | {{ volume(used) }}
+  **Current** | **{{ volume(current) }}**
+
+  {% endfor %}
+  ### <ha-icon icon="mdi:water"></ha-icon> Last Session
+
+  Water | Volume
+  :-- | --:
+  {% for label in ['cold', 'hot', 'total'] -%}
+  {% set amount = value(label ~ ' session') -%}
+  {{ label | title }} | {{ (amount ~ ' L') if amount else '—' }}
+  {% endfor %}
+  {% if rate %}*Calculated using {{ rate }} L per pulse.*{% endif %}
+  {%- endif -%}

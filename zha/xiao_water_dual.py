@@ -1,16 +1,86 @@
 """ZHA v2 support for the DIY dual water meter, including both firmware variants."""
 
+import asyncio
+
 from zha.application.platforms import AttrConfig, ClusterConfig
 from zha.application.platforms.number import NumberConfigurationEntity
-from zha.application.platforms.sensor import SmartEnergyMetering
+from zha.application.platforms.sensor import Sensor, SmartEnergyMetering
 from zha.exceptions import ZHAException
 from zhaquirks.builder import (
     EntityFilter, EntityType, QuirkBuilder, SensorDeviceClass, SensorStateClass,
 )
 from zhaquirks.clusters import CustomCluster
 import zigpy.types as t
-from zigpy.zcl import ReportingConfig, foundation as f
+from zigpy.zcl import (
+    AttributeReadEvent, AttributeReportedEvent, AttributeUpdatedEvent,
+    ReportingConfig, foundation as f,
+)
+from zigpy.zcl.clusters.general import Basic, Ota
 from zigpy.zcl.clusters.smartenergy import Metering
+
+
+class InstalledFirmware(Sensor):
+    """Show the running build from endpoint 3, including after an OTA update."""
+
+    _attribute_name = Basic.AttributeDefs.sw_build_id.name
+    _server_cluster_config = {
+        Basic.cluster_id: ClusterConfig(
+            attributes={Basic.AttributeDefs.sw_build_id: AttrConfig(read_on_startup=True)}
+        )
+    }
+
+    def on_add(self) -> None:
+        super().on_add()
+        self._refresh_task = None
+        self._expected = None
+        # The USB-only firmware has no OTA client.
+        endpoint = self.device.device.endpoints.get(4)
+        ota = endpoint.out_clusters.get(Ota.cluster_id) if endpoint else None
+        if ota is not None:
+            for event in (AttributeReadEvent, AttributeReportedEvent, AttributeUpdatedEvent):
+                self._on_remove_callbacks.append(ota.on_event(event.event_type, self._ota_changed))
+            self._check_version(ota.get(Ota.AttributeDefs.current_file_version.id))
+        # ZHA may initialize entirely from cache when installing the quirk.
+        if not self.native_value:
+            self._request_refresh()
+
+    def _ota_changed(self, event) -> None:
+        if event.attribute_id == Ota.AttributeDefs.current_file_version.id:
+            self._check_version(event.value)
+
+    def _check_version(self, version: int | None) -> None:
+        if version is None or version == 0xFFFFFFFF:
+            return
+        # ota/build.py packs these four bytes. Only Basic supplies the displayed value.
+        major, minor, patch, tweak = version.to_bytes(4, "big")
+        self._expected = f"{major}.{minor}.{patch}" + (f"+{tweak}" if tweak else "")
+        if self.native_value != self._expected:
+            self._request_refresh()
+
+    def _request_refresh(self) -> None:
+        if self._refresh_task is not None and not self._refresh_task.done():
+            return
+        task = self.device.gateway.async_create_background_task(
+            self._refresh_build(), name=f"Refresh {self.unique_id}"
+        )
+        self._refresh_task = task
+        self._tracked_tasks.append(task)
+        task.add_done_callback(self._tracked_tasks.remove)
+
+    def _needs_refresh(self) -> bool:
+        return not self.native_value or (
+            self._expected is not None and self.native_value != self._expected
+        )
+
+    async def _refresh_build(self) -> None:
+        if self._needs_refresh():
+            await self.async_update()
+        if not self._needs_refresh():
+            return
+        # Give the sleepy meter one more chance after a reboot.
+        await asyncio.sleep(15)
+        if self._needs_refresh():
+            await self.async_update()
 
 
 class Dial(CustomCluster):
@@ -75,6 +145,51 @@ class MeterSetting(NumberConfigurationEntity):
             raise ZHAException("Meter setting could not be verified")
 
 
+class InitialReading(Sensor):
+    """Estimate the calibration reading for a meter with a fixed pulse volume."""
+
+    _attribute_name = "current_summ_delivered"
+    _attr_suggested_display_precision = 3
+    _pending = None
+
+    @property
+    def native_value(self):
+        total = self._cluster.get(self._attribute_name)
+        dial = self._cluster.endpoint.in_clusters[Dial.cluster_id]
+        pulses = dial.get("pulses")
+        settings = self.device.device.endpoints[3].in_clusters[Settings.cluster_id]
+        litres = settings.get("litres_per_cycle")
+        if total in (None, 0xFFFFFFFFFFFF) or pulses in (None, 0xFFFFFFFF):
+            return None
+        if pulses and not litres:
+            return None
+        initial = int(total) - int(pulses) * int(litres or 0)
+        return initial / 1000 if 0 <= initial <= 0xFFFFFFFF else None
+
+    def on_add(self):
+        super().on_add()
+        dial = self._cluster.endpoint.in_clusters[Dial.cluster_id]
+        settings = self.device.device.endpoints[3].in_clusters[Settings.cluster_id]
+        for cluster in (dial, settings):
+            for event in (AttributeReadEvent, AttributeReportedEvent, AttributeUpdatedEvent):
+                self._on_remove_callbacks.append(
+                    cluster.on_event(event.event_type, self.handle_attribute_updated)
+                )
+        self._on_remove_callbacks.append(self._cancel_pending)
+
+    def _cancel_pending(self):
+        if self._pending is not None:
+            self._pending.cancel()
+            self._pending = None
+
+    def handle_attribute_updated(self, event):
+        if event.attribute_name not in (self._attribute_name, "pulses", "litres_per_cycle"):
+            return
+        # Metering and pulse counts arrive in separate frames for the same cycle.
+        self._cancel_pending()
+        self._pending = asyncio.get_running_loop().call_later(1, self.maybe_emit_state_changed_event)
+
+
 class Calibration(NumberConfigurationEntity):
     """Use the existing revision protocol so a transport retry is idempotent."""
 
@@ -125,6 +240,12 @@ builder = QuirkBuilder("DIY", "XIAO-WaterDual")
 for ep, side in ((1, "Cold"), (2, "Hot")):
     builder.replaces(Dial, endpoint_id=ep)
     builder.removes_entity(EntityFilter(endpoint_id=ep, function=lambda e: isinstance(e, SmartEnergyMetering)))
+    builder.adds_entity(
+        InitialReading, endpoint_id=ep, cluster_id=Metering.cluster_id,
+        unique_id_suffix="initial", unit="m³",
+        force_create=True, translation_key=f"{side.lower()}_water_initial",
+        fallback_name=f"{side} water initial",
+    )
     builder.sensor(
         "current_summ_delivered", Metering.cluster_id, endpoint_id=ep,
         divisor=1000, unit="m³", device_class=SensorDeviceClass.WATER,
@@ -137,12 +258,18 @@ for ep, side in ((1, "Cold"), (2, "Hot")):
         unique_id_suffix="calibrate", entity_type=EntityType.CONFIG, force_create=True,
         translation_key=f"calibrate_{side.lower()}", fallback_name=f"Calibrate {side.lower()} water",
     )
-    for attr, label, unit in (("session_litres", "session", "L"), ("pulses", "pulses", None)):
+    for attr, label, unit in (("session_litres", "session", "L"), ("pulses", "water pulses", None)):
         builder.sensor(
             attr, Dial.cluster_id, endpoint_id=ep, unit=unit, suggested_display_precision=0,
             reporting_config=report, translation_key=f"{side.lower()}_{attr}", fallback_name=f"{side} {label}",
         )
 
+builder.adds_entity(
+    InstalledFirmware, cluster_id=Basic.cluster_id, endpoint_id=3,
+    unique_id_suffix=Basic.AttributeDefs.sw_build_id.name,
+    entity_type=EntityType.DIAGNOSTIC, force_create=True,
+    translation_key="installed_firmware", fallback_name="Installed firmware",
+)
 builder.replaces(Settings, endpoint_id=3)
 builder.number(
     "tx_power", Settings.cluster_id, endpoint_id=3, min_value=-8, max_value=8,
